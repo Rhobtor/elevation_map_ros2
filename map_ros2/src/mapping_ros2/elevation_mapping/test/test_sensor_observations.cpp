@@ -21,12 +21,15 @@ protected:
   static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
   static void TearDownTestSuite() {rclcpp::shutdown();}
 
-  std::unique_ptr<elevation_mapping::ElevationMap> makeMap(const std::string& name)
+  std::unique_ptr<elevation_mapping::ElevationMap> makeMap(const std::string& name,
+    rclcpp::Clock::SharedPtr* clock = nullptr, double maxAge = 5.0, bool lowerRay = false)
   {
     rclcpp::NodeOptions options;
     options.parameter_overrides({
-      {"use_sim_time", true}, {"postprocessor_pipeline_name", ""}, {"fused_output_topic", ""}});
+      {"use_sim_time", true}, {"max_cell_age", maxAge}, {"use_lower_return_for_visibility", lowerRay},
+      {"postprocessor_pipeline_name", ""}, {"fused_output_topic", ""}});
     auto node = std::make_shared<rclcpp::Node>(name, options);
+    if (clock) {*clock = node->get_clock();}
     node->declare_parameter("postprocessor_num_threads", 1);
     auto map = std::make_unique<elevation_mapping::ElevationMap>(node);
     map->setFrameId("map");
@@ -78,6 +81,71 @@ TEST_F(SensorObservations, MaximumIsConservativeAndVarianceBelongsToThatMeasurem
   EXPECT_EQ(observations.getTimestamp(), 1000000001ULL);
   EXPECT_EQ(observations.getFrameId(), "map");
   EXPECT_EQ(observations["elevation"].array().isFinite().count(), 1);
+}
+
+TEST_F(SensorObservations, AgeCleanupKeepsOnlyRepeatedGroundUntilContradicted)
+{
+  rclcpp::Clock::SharedPtr clock;
+  auto map = makeMap("ground_age_test", &clock);
+  auto setTime = [&](int seconds) {
+    ASSERT_EQ(RCL_RET_OK, rcl_set_ros_time_override(clock->get_clock_handle(), seconds*1000000000LL));
+  };
+  grid_map::GridMap scan;
+  Eigen::Affine3d baseFromMap(Eigen::Translation3d(-4, 2, 0));
+  auto observe = [&](const std::vector<Eigen::Vector3f>& points, int seconds) {
+    setTime(seconds);
+    ASSERT_TRUE(add(*map, points, seconds*1000000000LL, &scan));
+    map->updateGroundMemory(scan, baseFromMap, 0.0, rclcpp::Time(seconds, 0, RCL_ROS_TIME));
+  };
+  const Eigen::Vector3f ground(4.25,-1.75,0), obstacle(5.25,-1.75,0.5), single(3.25,-1.75,0);
+  observe({ground, obstacle, single}, 1);
+  observe({ground, obstacle}, 2);
+  setTime(9);
+  map->visibilityCleanup(rclcpp::Time(9, 0, RCL_ROS_TIME));
+  const auto& raw = map->getRawGridMap();
+  EXPECT_FLOAT_EQ(raw.atPosition("elevation", ground.head<2>().cast<double>()), 0);
+  EXPECT_TRUE(std::isnan(raw.atPosition("elevation", obstacle.head<2>().cast<double>())));
+  EXPECT_TRUE(std::isnan(raw.atPosition("elevation", single.head<2>().cast<double>())));
+  EXPECT_TRUE(std::isnan(raw.atPosition("elevation", grid_map::Position(3.25,-2.75))));
+  observe({Eigen::Vector3f(ground.x(), ground.y(), -0.5)}, 10);
+  setTime(17);
+  map->visibilityCleanup(rclcpp::Time(17, 0, RCL_ROS_TIME));
+  EXPECT_TRUE(std::isnan(raw.atPosition("elevation", ground.head<2>().cast<double>())));
+}
+
+TEST_F(SensorObservations, AprilCleanupKeepsUnseenGroundAndClearsDepartedObstacle)
+{
+  rclcpp::Clock::SharedPtr clock;
+  auto map = makeMap("april_cleanup_test", &clock, 0.0, true);
+  const Eigen::Affine3d sensor(Eigen::Translation3d(2.25, -1.75, 1.0));
+  auto scan = [&](int seconds, const std::vector<Eigen::Vector3f>& points) {
+    ASSERT_EQ(RCL_RET_OK, rcl_set_ros_time_override(clock->get_clock_handle(), seconds*1000000000LL));
+    Eigen::VectorXf variances = Eigen::VectorXf::Constant(points.size(), 0.0001F);
+    auto stamp = rclcpp::Time(seconds, 0, RCL_ROS_TIME);
+    ASSERT_TRUE(map->add(cloud(points), variances, stamp, sensor));
+    map->visibilityCleanup(stamp);
+  };
+  const grid_map::Position occupied(4.25,-1.75), ground(4.25,-3.75);
+  scan(1, {{4.25F,-1.75F,1.5F}, {4.25F,-3.75F,0.0F}});
+  const auto& raw = map->getRawGridMap();
+  scan(20, {});
+  grid_map::Index index;
+  ASSERT_TRUE(raw.getIndex(occupied, index));
+  ASSERT_TRUE(raw.isValid(index));
+  EXPECT_FLOAT_EQ(raw.atPosition("elevation", occupied), 1.5F);
+  scan(21, {{6.25F,-1.75F,0.0F}});
+  EXPECT_TRUE(std::isnan(raw.atPosition("elevation", occupied)));
+  EXPECT_FLOAT_EQ(raw.atPosition("elevation", ground), 0.0F);
+  scan(22, {{4.25F,-1.75F,0.0F}});
+  EXPECT_FLOAT_EQ(raw.atPosition("elevation", occupied), 0.0F);
+  const grid_map::Position second(4.25,-2.75);
+  scan(23, {{4.25F,-2.75F,1.5F}});
+  scan(24, {{4.25F,-2.75F,0.0F}, {4.25F,-2.75F,1.5F}});
+  EXPECT_FLOAT_EQ(raw.atPosition("elevation", second), 1.5F);
+  scan(26, {{4.25F,-2.75F,0.0F}});
+  EXPECT_TRUE(std::isnan(raw.atPosition("elevation", second)));
+  scan(27, {{4.25F,-2.75F,0.0F}});
+  EXPECT_FLOAT_EQ(raw.atPosition("elevation", second), 0.0F);
 }
 
 TEST_F(SensorObservations, FreshLowerMeasurementsDoNotCopyTheStoredObstacle)

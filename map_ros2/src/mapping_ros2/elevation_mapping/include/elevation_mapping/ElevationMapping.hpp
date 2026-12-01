@@ -162,6 +162,8 @@ class ElevationMapping {
     rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr obstaclesGridPub_;
     std::optional<grid_map::Matrix> obstaclePersistEvidence_;
     bool sensorObservationsEnabled_{false};
+    bool retainGround_{false};
+    double groundZ_{0.0};
     std::string sensorObservationsSource_;
     rclcpp::Publisher<grid_map_msgs::msg::GridMap>::SharedPtr sensorObservationsPublisher_;
     std::int64_t lastSensorObservationNs_{0};

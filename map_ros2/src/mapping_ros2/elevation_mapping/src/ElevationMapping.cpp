@@ -101,6 +101,12 @@ ElevationMapping::ElevationMapping(std::shared_ptr<rclcpp::Node>& nodeHandle) :
 
   readParameters();
   sensorObservationsEnabled_ = nodeHandle_->declare_parameter("sensor_observations.enabled", false);
+  retainGround_ = nodeHandle_->declare_parameter("ground_memory.enabled", false);
+  groundZ_ = nodeHandle_->declare_parameter("ground_memory.base_z",
+    retainGround_ ? std::numeric_limits<double>::quiet_NaN() : 0.0);
+  if (retainGround_ && !std::isfinite(groundZ_)) {
+    throw std::invalid_argument("ground_memory.base_z must be the measured ground height in the robot base frame");
+  }
   sensorObservationsSource_ =
     nodeHandle_->declare_parameter<std::string>("sensor_observations.source", "velodyne_cloud");
   const auto observationTopic = nodeHandle_->declare_parameter<std::string>(
@@ -557,7 +563,6 @@ bool ElevationMapping::readParameters() {
   nodeHandle_->declare_parameter("enable_visibility_cleanup", true);
   nodeHandle_->declare_parameter("enable_continuous_cleanup", false);
   nodeHandle_->declare_parameter("scanning_duration", 1.0);
-  nodeHandle_->declare_parameter("max_cell_age", 0.0);
   nodeHandle_->declare_parameter("masked_replace_service_mask_layer_name", std::string("mask"));
 
   nodeHandle_->get_parameter("min_variance", map_.minVariance_);
@@ -570,7 +575,6 @@ bool ElevationMapping::readParameters() {
   nodeHandle_->get_parameter("enable_visibility_cleanup", map_.enableVisibilityCleanup_);
   nodeHandle_->get_parameter("enable_continuous_cleanup", map_.enableContinuousCleanup_);
   nodeHandle_->get_parameter("scanning_duration", map_.scanningDuration_);
-  nodeHandle_->get_parameter("max_cell_age", map_.maxCellAge_);
   nodeHandle_->get_parameter("masked_replace_service_mask_layer_name", maskedReplaceServiceMaskLayerName_);
 
   // Settings for initializing elevation map
@@ -999,9 +1003,15 @@ void ElevationMapping::pointCloudCallback(sensor_msgs::msg::PointCloud2::ConstSh
   }
   if (!map_.add(pointCloudProcessed, measurementVariances, lastPointCloudUpdateTime_,
                 Eigen::Affine3d(sensorProcessor_->transformationSensorToMap_),
-                exportObservations ? &observations : nullptr)) {
+                (exportObservations || retainGround_) ? &observations : nullptr)) {
     RCLCPP_ERROR(nodeHandle_->get_logger(), "Adding point cloud to elevation map failed.");
     return;
+  }
+  if (retainGround_) {
+    Eigen::Affine3d mapFromBase = Eigen::Affine3d::Identity();
+    mapFromBase.linear() = sensorProcessor_->rotationMapToBase_.toImplementation();
+    mapFromBase.translation() = sensorProcessor_->translationMapToBaseInMapFrame_.toImplementation();
+    map_.updateGroundMemory(observations, mapFromBase.inverse(), groundZ_, lastPointCloudUpdateTime_);
   }
   if (exportObservations) {
     sensorObservationsPublisher_->publish(grid_map::GridMapRosConverter::toMessage(observations));

@@ -65,6 +65,9 @@ class ElevationMap {
   bool add(const PointCloudType::Ptr pointCloud, Eigen::VectorXf& pointCloudVariances, const rclcpp::Time& timeStamp,
            const Eigen::Affine3d& transformationSensorToMap, grid_map::GridMap* observations = nullptr);
 
+  void updateGroundMemory(const grid_map::GridMap& scan, const Eigen::Affine3d& baseFromMap,
+                          double groundZ, const rclcpp::Time& stamp);
+
   /*!
    * Update the elevation map with variance update data.
    * @param varianceUpdate the variance update in vertical direction.
@@ -329,6 +332,7 @@ class ElevationMap {
   double visibilityCleanupDuration_;
   double scanningDuration_;
   double maxCellAge_;
+  bool useLowerReturnForVisibility_;
   std::string fusedMapTopic_;
 };
 

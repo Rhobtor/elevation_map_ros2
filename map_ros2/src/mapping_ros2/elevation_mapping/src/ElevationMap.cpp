@@ -58,7 +58,8 @@ ElevationMap::ElevationMap(std::shared_ptr<rclcpp::Node> nodeHandle)
       enableContinuousCleanup_(false),
       visibilityCleanupDuration_(0.0),
       scanningDuration_(1.0),
-      maxCellAge_(0.0),
+      maxCellAge_(nodeHandle_->declare_parameter("max_cell_age", 0.0)),
+      useLowerReturnForVisibility_(nodeHandle_->declare_parameter("use_lower_return_for_visibility", false)),
       fusedMapTopic_("elevation_map") {
   if (!nodeHandle_->has_parameter("fused_output_topic")) {
     nodeHandle_->declare_parameter("fused_output_topic", fusedMapTopic_);
@@ -137,6 +138,10 @@ bool ElevationMap::add(const PointCloudType::Ptr pointCloud, Eigen::VectorXf& po
   auto& sensorXatLowestScanLayer = rawMap_["sensor_x_at_lowest_scan"];
   auto& sensorYatLowestScanLayer = rawMap_["sensor_y_at_lowest_scan"];
   auto& sensorZatLowestScanLayer = rawMap_["sensor_z_at_lowest_scan"];
+  grid_map::Matrix scanCeiling;
+  if (useLowerReturnForVisibility_) {
+    scanCeiling = grid_map::Matrix::Constant(elevationLayer.rows(), elevationLayer.cols(), -INFINITY);
+  }
 
   std::vector<Eigen::Ref<const grid_map::Matrix>> basicLayers_;
   for (const std::string& layer : rawMap_.getBasicLayers()) {
@@ -165,6 +170,11 @@ bool ElevationMap::add(const PointCloudType::Ptr pointCloud, Eigen::VectorXf& po
     auto& sensorZatLowestScan = sensorZatLowestScanLayer(index(0), index(1));
 
     const float& pointVariance = pointCloudVariances(i);
+    if (useLowerReturnForVisibility_ && std::isfinite(point.z) &&
+        std::isfinite(pointVariance) && pointVariance >= 0.0F) {
+      auto& ceiling = scanCeiling(index(0), index(1));
+      ceiling = std::max(ceiling, point.z + 3.0F * std::sqrt(pointVariance));
+    }
     if (observations && std::isfinite(point.z) && std::isfinite(pointVariance) && pointVariance >= 0.0F) {
       auto& maximum = (*observationElevation)(index(0), index(1));
       auto& minimum = (*observationMinimum)(index(0), index(1));
@@ -248,6 +258,20 @@ bool ElevationMap::add(const PointCloudType::Ptr pointCloud, Eigen::VectorXf& po
   //ss << sensorXatLowestScanLayer.format(Eigen::IOFormat(Eigen::StreamPrecision, 0, ", ", "\n", "[", "]"));
   //RCLCPP_INFO(nodeHandle_->get_logger(), "robotPoseCovariance: \n%s", ss.str().c_str() );
   
+  if (useLowerReturnForVisibility_) {
+    // A lower outlier is not fused, but is still a visibility ray. Require
+    // every return in this cell/scan to be below the old surface.
+    for (Eigen::Index i = 0; i < scanCeiling.size(); ++i) {
+      const float ceiling = scanCeiling(i);
+      if (std::isfinite(ceiling) && elevationLayer(i) - 3.0F * std::sqrt(varianceLayer(i)) > ceiling &&
+          (!std::isfinite(lowestScanPointLayer(i)) || ceiling < lowestScanPointLayer(i))) {
+        lowestScanPointLayer(i) = ceiling;
+        sensorXatLowestScanLayer(i) = transformationSensorToMap.translation().x();
+        sensorYatLowestScanLayer(i) = transformationSensorToMap.translation().y();
+        sensorZatLowestScanLayer(i) = transformationSensorToMap.translation().z();
+      }
+    }
+  }
   clean();
   rawMap_.setTimestamp(timestamp.nanoseconds());  // Point cloud stores time in microseconds.
 
@@ -448,6 +472,45 @@ bool ElevationMap::fuse(const grid_map::Index& topLeftIndex, const grid_map::Ind
 
 
 
+void ElevationMap::updateGroundMemory(const grid_map::GridMap& scan, const Eigen::Affine3d& baseFromMap,
+                                     double groundZ, const rclcpp::Time& stamp) {
+  boost::recursive_mutex::scoped_lock lock(rawMapMutex_);
+  if (!rawMap_.exists("ground_memory_height")) {
+    rawMap_.add("ground_memory_height");
+    rawMap_.add("ground_candidate_time");
+  }
+  const float time = (stamp - initialTime_).seconds();
+  for (grid_map::GridMapIterator it(scan); !it.isPastEnd(); ++it) {
+    if (!scan.isValid(*it)) {continue;}
+    const float high = scan.at("elevation", *it), low = scan.at("minimum_elevation", *it);
+    auto& saved = rawMap_.at("ground_memory_height", *it);
+    auto& candidate = rawMap_.at("ground_candidate_time", *it);
+    const float height = rawMap_.at("elevation", *it);
+    // Test actual returns before trusting the filtered height: the fusion filter
+    // may reject the first measurement of a newly arrived obstacle or a drop.
+    if (!std::isfinite(height) || !std::isfinite(low) ||
+        std::max(std::abs(high-height), std::abs(low-height)) > 0.05 ||
+        (std::isfinite(saved) && std::max(std::abs(high-saved), std::abs(low-saved)) > 0.05)) {
+      saved = candidate = NAN;
+      continue;
+    }
+    grid_map::Position xy;
+    scan.getPosition(*it, xy);
+    const Eigen::Vector3d base = baseFromMap * Eigen::Vector3d(xy.x(), xy.y(), height);
+    if (!base.allFinite() || base.head<2>().norm() > 4.0) {continue;}
+    if (std::abs(base.z()-groundZ) > 0.06 || high-low > 0.05) {
+      saved = candidate = NAN;
+      continue;
+    }
+    if (!std::isfinite(candidate) || time < candidate || time-candidate > 2.0) {
+      candidate = time;
+    } else if (time-candidate >= 0.1) {
+      saved = height;
+      candidate = time;
+    }
+  }
+}
+
 void ElevationMap::visibilityCleanup(const rclcpp::Time& updatedTime) {
   // Get current time to compute calculation time.
   const auto methodStartTime = std::chrono::system_clock::now();
@@ -512,8 +575,11 @@ void ElevationMap::visibilityCleanup(const rclcpp::Time& updatedTime) {
     if (maxCellAge_ > 0.0) {
       const uint32_t lastUpdateSeconds = floatAsInt(
         visibilityCleanupMap_.at("dynamic_time", *iterator));
-      if (lastUpdateSeconds == 0u ||
-          updatedTimeSeconds - lastUpdateSeconds > static_cast<uint32_t>(std::ceil(maxCellAge_))) {
+      const bool rememberedGround = visibilityCleanupMap_.exists("ground_memory_height") &&
+        std::abs(visibilityCleanupMap_.at("ground_memory_height", *iterator) -
+                 visibilityCleanupMap_.at("elevation", *iterator)) <= 0.05;
+      if (!rememberedGround && (lastUpdateSeconds == 0u ||
+          updatedTimeSeconds - lastUpdateSeconds > static_cast<uint32_t>(std::ceil(maxCellAge_)))) {
         grid_map::Position position;
         visibilityCleanupMap_.getPosition(*iterator, position);
         cellPositionsToRemove.push_back(position);

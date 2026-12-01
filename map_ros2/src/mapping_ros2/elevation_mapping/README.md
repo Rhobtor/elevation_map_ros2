@@ -5,6 +5,78 @@
 This is a quick port of [Robot-Centric Elevation Mapping](https://github.com/ANYbotics/elevation_mapping) to ROS2 based on Aber-CRANC's [tf2 branch](https://github.com/Aber-CRANC/elevation_mapping/tree/tf2).
 Tested in ROS2 humble.
 
+## Remember measured ground on the local Velodyne map
+
+For the April 7 profile **without ground calibration or age expiry**, stop the
+previous mapper and run `ros2 launch elevation_mapping elevationMappingVelodyneApril.launch.py`.
+It restores the `cd2bc3d` 40 x 40 m rolling map, 0.15 m cells, fusion settings,
+20 Hz fusion publication setting and 10 Hz visibility cleanup on the current
+executable and sensor interfaces. Old heights remain inside the rolling window
+until contradicted: a new ray passing below a former obstacle removes that
+height, without erasing unobserved ground elsewhere. A removed height is
+also cleared when the new scan returns only significantly lower points in
+that same cell, even when the height fusion filter rejects them as outliers.
+The cell is then
+unknown until remeasured, not automatically free. An occluded obstacle can
+remain if no ray contradicts it. This profile does not change the local
+controller's separate obstacle memory.
+
+The usual launch supports opt-in selective retention. Measure the signed height of
+level ground in `base_link` first (metres; normally negative when the origin is
+above ground). With the previous mapper stopped and navigation inhibited:
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/PHD/elevation_map_ros2/install/local_setup.bash
+ros2 launch elevation_mapping elevationMappingVelodyne.launch.py \
+  retain_ground:=true ground_z_in_base:="${GROUND_Z_METRES:?set measured base-frame ground height}"
+```
+
+In the rolling map, a cell can outlive normal age cleanup only after agreeing
+returns in separate acquisitions (at least 0.1 s apart, within 2 s), within
+4 m of the base and 6 cm of the calibrated local ground plane. A scan with a
+height spread exceeding 5 cm is not ground evidence. This is a geometric
+heuristic, not a semantic classifier: very low objects can resemble ground and
+terrain that departs from the local plane may remain unknown. New contradictory
+returns revoke retention; free-space ray cleanup still applies. Other cells
+expire normally. This does not fill never-observed cells, refresh timestamps,
+preserve cells outside the moving window, or certify absence of obstacles.
+Turn it off by omitting the arguments.
+
+## Experimental longer Velodyne cell retention
+
+The separate `elevationMappingVelodyneRetention.launch.py` keeps unobserved
+map cells for up to 15 seconds instead of the usual 5 seconds. The usual
+`elevationMappingVelodyne.launch.py` without arguments still uses 5 seconds. This is a bounded
+age for every cell, **not** a ground classifier or a permanent map.
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/PHD/elevation_map_ros2/install/local_setup.bash
+ros2 launch elevation_mapping elevationMappingVelodyneRetention.launch.py
+```
+
+The `max_cell_age` launch argument can override the 15-second experimental
+value. Run only one mapper on the shared topics. The LiDAR, point-cloud filter,
+TF and Unity must be running as for the original launch. Use this experiment
+for map observation with navigation stopped; it is not validated for the
+physical robot or autonomous navigation.
+
+Visibility cleanup remains enabled at 2 Hz and can remove a previous obstacle
+when later sensor rays demonstrate that the space is free. Longer aging also
+retains old obstacles when no such rays are available. In a synthetic isolated
+test, a visible departed obstacle was cleared under both settings; an
+unobserved ground cell and an occluded obstacle both remained at 10 seconds
+with the experimental setting and had expired by 22 seconds. The baseline
+had expired both by 10 seconds. This test is not a real moving-person trial.
+The map consumers do not necessarily distinguish old terrain from a current
+observation, so retained cells must not be interpreted as verified free space.
+The moving 21 x 21 m map also discards areas that leave its extent.
+
+`test/test_velodyne_retention_launch.py` compares all live parameters for the
+original, experimental and overridden launches. Run it in an isolated ROS
+domain with `ROS_LOCALHOST_ONLY=1` and no other mapper in that domain.
+
 ## Optional fresh Velodyne observations (Phase 0.5)
 
 The existing mapper can export the current processed Velodyne acquisition without modifying the
